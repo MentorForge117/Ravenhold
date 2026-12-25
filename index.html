@@ -163,7 +163,7 @@ function migrate(d) {
   d.schema = SCHEMA;
   for (const k of COLL) { d[k] = (d[k] || []).filter(x => x && typeof x === "object"); d[k].forEach(x => { x.u = +x.u || 0; }); }
   cleanValues(d);
-  tidyPayments(d);
+  tidyPayments(d, true);
   return d;
 }
 /* backup files come from outside the app: force dates, amounts, colors and repeats into the shapes the screens expect */
@@ -182,20 +182,25 @@ function cleanValues(d) {
   d.activity = d.activity.filter(a => a && typeof a === "object"); d.activity.forEach(a => { a.at = str(a.at); });
 }
 /* A bill keeps paid[date] = true, and paidU[date] = when that date was last marked or unmarked.
-   Every payment also has one linked expense. This keeps the two in step. */
-function tidyPayments(d) {
+   Every payment also has one expense under Spending. Its id comes from the bill and date, so two phones
+   that mark the same bill paid share one expense instead of adding two. */
+const payId = link => "pay|" + link;
+function tidyPayments(d, loading) {
   const bills = new Map(d.bills.map(b => [b.id, b])), byLink = new Map();
   d.expenses.forEach(e => { if (typeof e.link === "string") byLink.set(e.link, [...(byLink.get(e.link) || []), e]); });
+  const drop = new Set();
   for (const [link, all] of byLink) {
-    const live = all.filter(e => !e.del).sort((p, q) => p.u - q.u || String(p.id).localeCompare(String(q.id)));
-    live.slice(1).forEach(kill); /* paid on two phones: count it once */
+    /* older versions gave each payment a random id: fold them into one */
+    const live = all.filter(e => !e.del), e = (live.length ? live : all).reduce((p, q) => q.u > p.u ? q : p);
+    all.forEach(x => { if (x !== e) drop.add(x); });
+    e.id = payId(link);
     const cut = link.lastIndexOf("|"), b = bills.get(link.slice(0, cut)), day = link.slice(cut + 1);
     if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
-    if (!b.paidU[day]) { /* saved by an older version: a live expense means it was paid */
-      b.paidU[day] = Math.max(...(live.length ? live : all).map(e => e.u));
-      if (live.length) b.paid[day] = true;
-    } else if (!b.paid[day] && live.length) kill(live[0]);
+    if (!b.paidU[day]) { b.paidU[day] = e.u; if (!e.del) b.paid[day] = true; } /* saved by an older version: an expense means it was paid */
+    else if (loading && !!b.paid[day] === !e.del && e.u > b.paidU[day]) b.paidU[day] = e.u; /* changed since by an older version */
+    else if (!b.paid[day] && !e.del) kill(e);
   }
+  if (drop.size) d.expenses = d.expenses.filter(e => !drop.has(e));
 }
 let S, DEVICE = { actor: null, theme: null };
 const L = k => S[k].filter(x => !x.del);
@@ -586,7 +591,7 @@ document.getElementById("view").addEventListener("click", e => {
   else if (a === "bill-paid") {
     const x = find("bills"), d = b.dataset.d; x.paid ||= {}; x.paidU ||= {}; x.paidU[d] = now(); const key = x.id + "|" + d;
     if (x.paid[d]) { delete x.paid[d]; S.expenses.filter(z => z.link === key && !z.del).forEach(kill); stamp(x); commit(`Unmarked “${x.title}” paid`); }
-    else { x.paid[d] = true; stamp(x); S.expenses.push(stamp({ id: uid(), amount: x.amount, cat: "Bills", who: x.who || DEVICE.actor, date: today(), note: x.title, link: key })); commit(`Paid ${x.title} ${money(x.amount)}`); }
+    else { x.paid[d] = true; stamp(x); S.expenses = S.expenses.filter(z => z.link !== key); S.expenses.push(stamp({ id: payId(key), amount: x.amount, cat: "Bills", who: x.who || DEVICE.actor, date: today(), note: x.title, link: key })); commit(`Paid ${x.title} ${money(x.amount)}`); }
   }
   else if (a === "bill-del") { const x = find("bills"); if (!confirm(`Delete bill “${x.title}”?`)) return; kill(x); commit(`Deleted bill “${x.title}”`); }
   else if (a === "pick-list") { selList = id; render(); }
