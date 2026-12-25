@@ -82,6 +82,9 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent);flex:none
 .post.pin{background:var(--soft);border-radius:10px;padding:12px;margin-bottom:6px;border-top:0}
 .post .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px}
 .post .body{white-space:pre-wrap;overflow-wrap:anywhere}
+.alert{border:2px solid var(--warn);background:var(--card);border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px}
+.alert b{color:var(--warn)}
+.alert .row{margin:10px 0 0}
 .post .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}
 details{border-top:1px solid var(--line);padding:8px 0}
 details:first-of-type{border-top:0}
@@ -98,7 +101,7 @@ details ol{padding-left:20px}
 <script>
 "use strict";
 /* ============ helpers ============ */
-const KEY = "homebase.v1", DEV = "homebase.device", SCHEMA = 3;
+const KEY = "homebase.v1", DEV = "homebase.device", SCHEMA = 3, DAMAGED = "homebase.damaged.", DEFAULT_NAME = "My Household";
 const COLORS = ["#2f6f9f","#c0472f","#2f7d4f","#a8742f","#6c4fb3","#2f8a86","#b34f7a","#6b7a2f"];
 const CATS = { Family: "#2f7d4f", Work: "#2f6f9f", School: "#a8742f", Appointment: "#b34f7a", Other: "#6b7a8f" };
 const REPS = [["", "Does not repeat"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["yearly", "Yearly"]];
@@ -137,16 +140,18 @@ function occ(base, rep, a, b) {
 const nextAfter = (due, rep, after) => occ(due, rep, addDays(after, 1), addDays(after, 800))[0] || addDays(after, 1);
 
 /* ============ storage ============ */
-let warn = false;
+let warn = false;      /* the last save failed */
+let locked = false;    /* unreadable data could not be set aside, so never write over it */
+let lastRaw = null;    /* what this tab last read from or wrote to storage */
 function blank() {
-  return { schema: SCHEMA, app: "homebase", created: new Date().toISOString(), household: { name: "My Household", u: now() },
+  return { schema: SCHEMA, app: "homebase", created: new Date().toISOString(), household: { name: DEFAULT_NAME, u: 0 },
     members: [], tasks: [], events: [], lists: [], items: [], expenses: [], bills: [], posts: [], activity: [], modules: {} };
 }
 function migrate(d) {
   if (!d || d.app !== "homebase") throw new Error("not homebase data");
   const t = now();
   d.modules ||= {}; d.activity ||= [];
-  d.household ||= { name: "My Household" }; d.household.u ||= 0;
+  d.household ||= { name: DEFAULT_NAME }; d.household.u ||= 0;
   if (d.schema < 2 || d.shopping) {
     d.lists ||= []; d.items ||= [];
     if (d.shopping?.length) {
@@ -156,14 +161,52 @@ function migrate(d) {
     delete d.shopping; delete d.actor;
   }
   d.schema = SCHEMA;
-  for (const k of COLL) { d[k] ||= []; d[k].forEach(x => { x.u ||= 0; }); }
+  for (const k of COLL) { d[k] = (d[k] || []).filter(x => x && typeof x === "object"); d[k].forEach(x => { x.u = +x.u || 0; }); }
+  cleanValues(d);
+  tidyPayments(d, true);
   return d;
+}
+/* backup files come from outside the app: force dates, amounts, colors and repeats into the shapes the screens expect */
+function cleanValues(d) {
+  const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s), str = v => v == null ? "" : String(v);
+  const rep = x => { if (!REPS.some(([v]) => v === x.rep)) x.rep = ""; };
+  d.members.forEach(m => { if (!/^#[0-9a-f]{6}$/i.test(m.color)) m.color = COLORS[0]; });
+  d.events.forEach(x => { rep(x); if (!isDate(x.date)) x.date = ""; x.time = str(x.time); });
+  d.tasks.forEach(x => { rep(x); if (!isDate(x.due)) x.due = ""; });
+  d.bills.forEach(x => {
+    rep(x); if (!isDate(x.date)) x.date = ""; x.amount = +x.amount || 0;
+    for (const f of ["paid", "paidU"]) x[f] = Object.fromEntries(Object.entries(x[f] || {}).filter(([k]) => isDate(k)));
+  });
+  d.expenses.forEach(x => { x.date = str(x.date); x.amount = +x.amount || 0; });
+  d.posts.forEach(x => { x.at = str(x.at); });
+  d.activity = d.activity.filter(a => a && typeof a === "object"); d.activity.forEach(a => { a.at = str(a.at); });
+}
+/* A bill keeps paid[date] = true, and paidU[date] = when that date was last marked or unmarked.
+   Every payment also has one expense under Spending. Its id comes from the bill and date, so two phones
+   that mark the same bill paid share one expense instead of adding two. */
+const payId = link => "pay|" + link;
+function tidyPayments(d, loading) {
+  const bills = new Map(d.bills.map(b => [b.id, b])), byLink = new Map();
+  d.expenses.forEach(e => { if (typeof e.link === "string") byLink.set(e.link, [...(byLink.get(e.link) || []), e]); });
+  const drop = new Set();
+  for (const [link, all] of byLink) {
+    /* older versions gave each payment a random id: fold them into one */
+    const live = all.filter(e => !e.del), e = (live.length ? live : all).reduce((p, q) => q.u > p.u ? q : p);
+    all.forEach(x => { if (x !== e) drop.add(x); });
+    e.id = payId(link);
+    const cut = link.lastIndexOf("|"), b = bills.get(link.slice(0, cut)), day = link.slice(cut + 1);
+    if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    if (!b.paidU[day]) { b.paidU[day] = e.u; if (!e.del) b.paid[day] = true; } /* saved by an older version: an expense means it was paid */
+    else if (loading && !!b.paid[day] === !e.del && e.u > b.paidU[day]) b.paidU[day] = e.u; /* changed since by an older version */
+    else if (!b.paid[day] && !e.del) kill(e);
+  }
+  if (drop.size) d.expenses = d.expenses.filter(e => !drop.has(e));
 }
 let S, DEVICE = { actor: null, theme: null };
 const L = k => S[k].filter(x => !x.del);
 const member = id => S.members.find(m => m.id === id && !m.del);
 const mName = id => member(id)?.name ?? "Anyone";
-const chip = id => { const m = member(id); return m ? `<span class="chip" style="background:${m.color}">${esc(m.name)}</span>` : ""; };
+const chip = id => { const m = member(id); return m ? `<span class="chip" style="background:${esc(m.color)}">${esc(m.name)}</span>` : ""; };
 const catChip = c => `<span class="chip cat" style="color:${CATS[c] || CATS.Other}">${esc(c || "Other")}</span>`;
 const stamp = x => { x.u = now(); return x; };
 const kill = x => { x.del = true; stamp(x); };
@@ -173,21 +216,61 @@ function ensureBasics() {
   if (!member(DEVICE.actor)) DEVICE.actor = L("members")[0].id;
 }
 function loadAll() {
-  try { const r = localStorage.getItem(KEY); S = r ? migrate(JSON.parse(r)) : blank(); } catch (e) { S = blank(); warn = true; }
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); } catch (e) { warn = true; }
+  try { S = raw ? migrate(JSON.parse(raw)) : blank(); }
+  catch (e) {
+    S = blank();
+    try { localStorage.setItem(DAMAGED + now(), raw); } catch (e2) { locked = true; }
+  }
+  lastRaw = raw;
   try { Object.assign(DEVICE, JSON.parse(localStorage.getItem(DEV) || "{}")); } catch (e) {}
   ensureBasics();
   if (!DEVICE.theme) DEVICE.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "midnight" : "ocean";
 }
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { warn = true; } };
+const save = () => {
+  if (locked) { warn = true; return; }
+  try { const raw = JSON.stringify(S); localStorage.setItem(KEY, raw); lastRaw = raw; warn = false; } catch (e) { warn = true; }
+};
+/* pick up what another tab saved, so this tab never writes an old copy over it. True if anything changed. */
+function refresh() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw || raw === lastRaw || locked) return false;
+    const other = migrate(JSON.parse(raw));
+    if (warn) mergeData(other); else S = other; /* unsaved changes here: combine, do not drop them */
+    lastRaw = raw; ensureBasics();
+    return true;
+  } catch (e) { return false; }
+}
+const damagedKeys = () => { try { return Object.keys(localStorage).filter(k => k.startsWith(DAMAGED)); } catch (e) { return []; } };
 const saveDev = () => { try { localStorage.setItem(DEV, JSON.stringify(DEVICE)); } catch (e) {} };
 function log(text) { S.activity.unshift({ id: uid(), at: new Date().toISOString(), by: DEVICE.actor, text }); S.activity = S.activity.slice(0, 200); }
 let focusSel = null;
-function commit(text, focus) { if (text) log(text); stamp(S.household); save(); focusSel = focus || null; render(); }
-const memberOptions = (sel, any = true, anyLabel = "Anyone") => (any ? `<option value="">${anyLabel}</option>` : "") + L("members").map(m => `<option value="${m.id}" ${m.id === sel ? "selected" : ""}>${esc(m.name)}</option>`).join("");
+function commit(text, focus) { if (text) log(text); save(); focusSel = focus || null; render(); }
+const memberOptions = (sel, any = true, anyLabel = "Anyone") => (any ? `<option value="">${anyLabel}</option>` : "") + L("members").map(m => `<option value="${esc(m.id)}" ${m.id === sel ? "selected" : ""}>${esc(m.name)}</option>`).join("");
 const repOptions = sel => REPS.map(([v, n]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${n}</option>`).join("");
 const catOptions = sel => Object.keys(CATS).map(c => `<option ${c === sel ? "selected" : ""}>${c}</option>`).join("");
 
-/* merge another phone's backup: newest change per item wins, deletes carry over */
+/* two copies of one item: the newest edit wins, but paid dates and "Got it" marks from both are kept */
+function mergeItem(l, r) {
+  const before = JSON.stringify([l.paid, l.acks]), newer = r.u > l.u;
+  let paid, paidU;
+  if (l.paid && r.paid) {
+    paid = {}; paidU = {};
+    for (const d of new Set([l, r].flatMap(x => [...Object.keys(x.paid), ...Object.keys(x.paidU)]))) {
+      const lu = l.paidU[d] || 0, ru = r.paidU[d] || 0;
+      if (lu === ru ? l.paid[d] || r.paid[d] : (lu > ru ? l : r).paid[d]) paid[d] = true;
+      paidU[d] = Math.max(lu, ru);
+    }
+  }
+  const acks = l.acks || r.acks ? { ...l.acks, ...r.acks } : null;
+  if (newer) { Object.keys(l).forEach(p => delete l[p]); Object.assign(l, r); }
+  if (paid) { l.paid = paid; l.paidU = paidU; }
+  if (acks) l.acks = acks;
+  return newer || JSON.stringify([l.paid, l.acks]) !== before;
+}
+/* merge another phone's backup, item by item; deletes carry over */
 function mergeData(remote) {
   remote = migrate(remote);
   let added = 0, updated = 0;
@@ -196,13 +279,15 @@ function mergeData(remote) {
     for (const r of remote[k]) {
       const l = map.get(r.id);
       if (!l) { S[k].push(r); added++; }
-      else if ((r.u || 0) > (l.u || 0)) { Object.keys(l).forEach(p => delete l[p]); Object.assign(l, r); updated++; }
+      else if (mergeItem(l, r)) updated++;
     }
   }
+  tidyPayments(S);
   const have = new Set(S.activity.map(a => a.id));
   remote.activity.forEach(a => { if (!have.has(a.id)) S.activity.push(a); });
   S.activity.sort((a, b) => b.at.localeCompare(a.at)); S.activity = S.activity.slice(0, 200);
-  if ((remote.household.u || 0) > (S.household.u || 0)) S.household = remote.household;
+  const mineSet = S.household.name !== DEFAULT_NAME, theirsSet = remote.household.name !== DEFAULT_NAME;
+  if (theirsSet && (!mineSet || (remote.household.u || 0) > (S.household.u || 0))) S.household = remote.household;
   ensureBasics();
   return { added, updated };
 }
@@ -213,15 +298,19 @@ async function shareText(text) {
   try { await navigator.clipboard.writeText(text); alert("Copied. Paste it into a message."); } catch (e) { prompt("Copy this text:", text); }
 }
 function backupBlob() { return new Blob([JSON.stringify(S, null, 2)], { type: "application/json" }); }
-function downloadBackup() {
-  const link = document.createElement("a"); link.href = URL.createObjectURL(backupBlob());
-  link.download = `ravenhold-backup-${today()}.json`; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+function download(blob, name) {
+  const link = document.createElement("a"); link.href = URL.createObjectURL(blob);
+  link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
+const downloadBackup = () => download(backupBlob(), `ravenhold-backup-${today()}.json`);
 async function shareBackup() {
   const f = new File([backupBlob()], `ravenhold-${today()}.json`, { type: "application/json" });
   if (navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f], title: "Ravenhold update" }); return; } catch (e) { if (e.name === "AbortError") return; } }
   downloadBackup();
 }
+
+/* unpaid dates before today: one-time bills however old, repeating bills up to a year back */
+const lateDates = x => occ(x.date, x.rep, x.rep ? addDays(today(), -365) : "0000-01-01", addDays(today(), -1)).filter(d => !x.paid?.[d]);
 
 /* what is on a given day */
 function itemsOn(d, who) {
@@ -282,13 +371,13 @@ function vCalendar() {
   }
   const it = itemsOn(selDay, fWho);
   const overdue = L("tasks").filter(x => !x.done && x.due && x.due < t).length;
-  const unpaid = L("bills").filter(x => occ(x.date, x.rep, addDays(t, -7), addDays(t, -1)).some(d => !x.paid?.[d])).length;
+  const unpaid = L("bills").filter(x => lateDates(x).length).length;
   const pretty = parse(selDay).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
   const asks = pendingForMe();
   return `${asks ? `<button class="banner" data-act="goto" data-tab="board">${asks} question${asks > 1 ? "s" : ""} waiting for you on the Board.</button>` : ""}
   ${overdue ? `<button class="banner" data-act="goto" data-tab="tasks">${overdue} overdue task${overdue > 1 ? "s" : ""}. Tap to view.</button>` : ""}
-  ${unpaid ? `<button class="banner" data-act="goto" data-tab="money">${unpaid} bill${unpaid > 1 ? "s" : ""} past due in the last week.</button>` : ""}
-  <div class="pills"><button class="pill ${!fWho ? "on" : ""}" data-act="who" data-id="">Everyone</button>${L("members").map(m => `<button class="pill ${fWho === m.id ? "on" : ""}" data-act="who" data-id="${m.id}">${esc(m.name)}</button>`).join("")}</div>
+  ${unpaid ? `<button class="banner" data-act="goto" data-tab="money">${unpaid} bill${unpaid > 1 ? "s" : ""} past due. Tap to view.</button>` : ""}
+  <div class="pills"><button class="pill ${!fWho ? "on" : ""}" data-act="who" data-id="">Everyone</button>${L("members").map(m => `<button class="pill ${fWho === m.id ? "on" : ""}" data-act="who" data-id="${esc(m.id)}">${esc(m.name)}</button>`).join("")}</div>
   <div class="card">
     <div class="calhead"><button class="btn ghost" data-act="month" data-d="-1" aria-label="Previous month">‹</button>
     <h2>${first.toLocaleDateString([], { month: "long", year: "numeric" })}</h2>
@@ -299,9 +388,9 @@ function vCalendar() {
   </div>
   <div class="card"><h2>${esc(pretty)}</h2>
     ${it.e.length || it.b.length || it.t.length ? `<ul>
-      ${it.e.map(e => `<li><span class="t">${esc(e.title)}${e.time ? ` <span class="mute">${esc(e.time)}</span>` : ""}${e.rep ? ` <span class="mute">↻</span>` : ""}</span>${catChip(e.cat)}${chip(e.who)}<button class="x" data-act="event-del" data-id="${e.id}" aria-label="Delete event">×</button></li>`).join("")}
-      ${it.b.map(x => `<li class="${x.paid ? "done" : ""}"><input type="checkbox" data-act="bill-paid" data-id="${x.bill.id}" data-d="${x.d}" ${x.paid ? "checked" : ""} aria-label="Paid"><span class="t">${esc(x.bill.title)} <span class="mute">bill ${money(x.bill.amount)}</span></span>${chip(x.bill.who)}</li>`).join("")}
-      ${it.t.map(x => `<li class="${x.done ? "done" : ""}"><input type="checkbox" data-act="task-toggle" data-id="${x.id}" ${x.done ? "checked" : ""} aria-label="Done"><span class="t">${esc(x.title)} <span class="mute">to-do${x.rep ? " ↻" : ""}</span></span>${chip(x.who)}</li>`).join("")}
+      ${it.e.map(e => `<li><span class="t">${esc(e.title)}${e.time ? ` <span class="mute">${esc(e.time)}</span>` : ""}${e.rep ? ` <span class="mute">↻</span>` : ""}</span>${catChip(e.cat)}${chip(e.who)}<button class="x" data-act="event-del" data-id="${esc(e.id)}" aria-label="Delete event">×</button></li>`).join("")}
+      ${it.b.map(x => `<li class="${x.paid ? "done" : ""}"><input type="checkbox" data-act="bill-paid" data-id="${esc(x.bill.id)}" data-d="${esc(x.d)}" ${x.paid ? "checked" : ""} aria-label="Paid"><span class="t">${esc(x.bill.title)} <span class="mute">bill ${money(x.bill.amount)}</span></span>${chip(x.bill.who)}</li>`).join("")}
+      ${it.t.map(x => `<li class="${x.done ? "done" : ""}"><input type="checkbox" data-act="task-toggle" data-id="${esc(x.id)}" ${x.done ? "checked" : ""} aria-label="Done"><span class="t">${esc(x.title)} <span class="mute">to-do${x.rep ? " ↻" : ""}</span></span>${chip(x.who)}</li>`).join("")}
     </ul>` : `<div class="empty">Nothing on this day.</div>`}
     <h2 style="margin-top:14px">Add to this day</h2>
     <form class="row" data-form="event"><input class="grow" type="text" name="title" placeholder="Event: work shift, practice, appointment…" required>
@@ -317,11 +406,11 @@ function vLists() {
   if (!lists.find(l => l.id === selList)) selList = lists[0]?.id;
   const items = L("items").filter(i => i.list === selList).sort((a, b) => (a.done - b.done) || a.u - b.u);
   const left = items.filter(i => !i.done).length;
-  return `<div class="pills">${lists.map(l => `<button class="pill ${l.id === selList ? "on" : ""}" data-act="pick-list" data-id="${l.id}">${esc(l.name)}</button>`).join("")}</div>
+  return `<div class="pills">${lists.map(l => `<button class="pill ${l.id === selList ? "on" : ""}" data-act="pick-list" data-id="${esc(l.id)}">${esc(l.name)}</button>`).join("")}</div>
   <div class="card">
     <h2>${esc(lists.find(l => l.id === selList)?.name || "")} · ${left} left</h2>
     <form class="row" data-form="item"><input class="grow" type="text" name="title" placeholder="Add item" required autocomplete="off"><input type="text" name="qty" placeholder="Qty" size="4"><button class="btn">Add</button></form>
-    ${items.length ? `<ul>${items.map(i => `<li class="${i.done ? "done" : ""}"><input type="checkbox" data-act="item-toggle" data-id="${i.id}" ${i.done ? "checked" : ""} aria-label="Check"><span class="t">${esc(i.title)}${i.qty ? ` <span class="mute">× ${esc(i.qty)}</span>` : ""}</span><button class="x" data-act="item-del" data-id="${i.id}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">Empty list.</div>`}
+    ${items.length ? `<ul>${items.map(i => `<li class="${i.done ? "done" : ""}"><input type="checkbox" data-act="item-toggle" data-id="${esc(i.id)}" ${i.done ? "checked" : ""} aria-label="Check"><span class="t">${esc(i.title)}${i.qty ? ` <span class="mute">× ${esc(i.qty)}</span>` : ""}</span><button class="x" data-act="item-del" data-id="${esc(i.id)}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">Empty list.</div>`}
     <div class="row" style="margin-top:10px"><button class="btn ghost small" data-act="items-clear">Clear checked</button><button class="btn ghost small" data-act="items-reset">Uncheck all</button><button class="btn ghost small" data-act="list-share">Share list</button><button class="btn ghost small" data-act="list-del">Delete list</button></div>
   </div>
   <div class="card"><h2>New list</h2>
@@ -332,12 +421,12 @@ function vTasks() {
   const t = today();
   let list = L("tasks"); if (todoWho) list = list.filter(x => x.who === todoWho);
   list = [...list].sort((a, b) => (a.done - b.done) || ((a.due || "9999").localeCompare(b.due || "9999")));
-  return `<div class="pills"><button class="pill ${!todoWho ? "on" : ""}" data-act="todo-who" data-id="">Everyone</button><button class="pill ${todoWho === DEVICE.actor ? "on" : ""}" data-act="todo-who" data-id="${DEVICE.actor}">Mine</button>${L("members").filter(m => m.id !== DEVICE.actor).map(m => `<button class="pill ${todoWho === m.id ? "on" : ""}" data-act="todo-who" data-id="${m.id}">${esc(m.name)}</button>`).join("")}</div>
+  return `<div class="pills"><button class="pill ${!todoWho ? "on" : ""}" data-act="todo-who" data-id="">Everyone</button><button class="pill ${todoWho === DEVICE.actor ? "on" : ""}" data-act="todo-who" data-id="${esc(DEVICE.actor)}">Mine</button>${L("members").filter(m => m.id !== DEVICE.actor).map(m => `<button class="pill ${todoWho === m.id ? "on" : ""}" data-act="todo-who" data-id="${esc(m.id)}">${esc(m.name)}</button>`).join("")}</div>
   <div class="card"><h2>Add chore or to-do</h2>
     <form class="row" data-form="task"><input class="grow" type="text" name="title" placeholder="What needs doing?" required>
     <select name="who">${memberOptions("")}</select><input type="date" name="due"><select name="rep">${repOptions("")}</select><button class="btn">Add</button></form>
     <div class="note" style="margin-top:0;margin-bottom:8px">Repeating chores move to their next date when you check them off.</div>
-    ${list.length ? `<ul>${list.map(x => `<li class="${x.done ? "done" : ""}"><input type="checkbox" data-act="task-toggle" data-id="${x.id}" ${x.done ? "checked" : ""} aria-label="Done"><span class="t">${esc(x.title)}${x.due ? ` <span class="mute ${!x.done && x.due < t ? "over" : ""}">${esc(x.due)}</span>` : ""}${x.rep ? ` <span class="mute">↻ ${x.rep}</span>` : ""}</span>${chip(x.who)}<button class="x" data-act="task-del" data-id="${x.id}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">Nothing here.</div>`}</div>`;
+    ${list.length ? `<ul>${list.map(x => `<li class="${x.done ? "done" : ""}"><input type="checkbox" data-act="task-toggle" data-id="${esc(x.id)}" ${x.done ? "checked" : ""} aria-label="Done"><span class="t">${esc(x.title)}${x.due ? ` <span class="mute ${!x.done && x.due < t ? "over" : ""}">${esc(x.due)}</span>` : ""}${x.rep ? ` <span class="mute">↻ ${esc(x.rep)}</span>` : ""}</span>${chip(x.who)}<button class="x" data-act="task-del" data-id="${esc(x.id)}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">Nothing here.</div>`}</div>`;
 }
 
 function vMoney() {
@@ -345,11 +434,13 @@ function vMoney() {
   return sub + (moneySub === "bills" ? vBills() : vSpend());
 }
 function vBills() {
-  const t = today(), from = addDays(t, -35), to = addDays(t, 45);
+  const t = today(), to = addDays(t, 45);
   const rows = [];
-  L("bills").forEach(x => occ(x.date, x.rep, from, to).forEach(d => rows.push({ bill: x, d, paid: !!x.paid?.[d] })));
+  L("bills").forEach(x => {
+    lateDates(x).forEach(d => rows.push({ bill: x, d, paid: false }));
+    occ(x.date, x.rep, addDays(t, -7), to).forEach(d => { if (d >= t || x.paid?.[d]) rows.push({ bill: x, d, paid: !!x.paid?.[d] }); });
+  });
   rows.sort((p, q) => p.d.localeCompare(q.d));
-  const shown = rows.filter(r => !r.paid ? true : r.d >= addDays(t, -7));
   const due30 = rows.filter(r => !r.paid && r.d >= t && r.d <= addDays(t, 30)).reduce((s, r) => s + r.bill.amount, 0);
   const late = rows.filter(r => !r.paid && r.d < t);
   return `<div class="grid2"><div class="card"><h2>Due next 30 days</h2><div class="big">${money(due30)}</div></div>
@@ -360,8 +451,8 @@ function vBills() {
     <input type="date" name="date" value="${t}" required><select name="rep">${repOptions("monthly")}</select>
     <select name="who">${memberOptions("", true, "Whoever")}</select><button class="btn">Add</button></form>
     <div class="note" style="margin-top:0">Checking a bill as paid also logs it under Spending. Amounts are for your own tracking.</div></div>
-  <div class="card"><h2>Bills</h2>${shown.length ? `<ul>${shown.map(r => `<li class="${r.paid ? "done" : ""}"><input type="checkbox" data-act="bill-paid" data-id="${r.bill.id}" data-d="${r.d}" ${r.paid ? "checked" : ""} aria-label="Paid"><span class="t">${esc(r.bill.title)} ${money(r.bill.amount)}<div class="mute ${!r.paid && r.d < t ? "over" : ""}">${r.d < t && !r.paid ? "past due " : "due "}${esc(r.d)}</div></span>${chip(r.bill.who)}</li>`).join("")}</ul>` : `<div class="empty">No bills yet.</div>`}</div>
-  ${L("bills").length ? `<div class="card"><h2>Manage</h2><ul>${L("bills").map(x => `<li><span class="t">${esc(x.title)} ${money(x.amount)}<div class="mute">${x.rep || "one time"} from ${esc(x.date)}</div></span><button class="x" data-act="bill-del" data-id="${x.id}" aria-label="Delete bill">×</button></li>`).join("")}</ul></div>` : ""}`;
+  <div class="card"><h2>Bills</h2>${rows.length ? `<ul>${rows.map(r => `<li class="${r.paid ? "done" : ""}"><input type="checkbox" data-act="bill-paid" data-id="${esc(r.bill.id)}" data-d="${esc(r.d)}" ${r.paid ? "checked" : ""} aria-label="Paid"><span class="t">${esc(r.bill.title)} ${money(r.bill.amount)}<div class="mute ${!r.paid && r.d < t ? "over" : ""}">${r.d < t && !r.paid ? "past due " : "due "}${esc(r.d)}</div></span>${chip(r.bill.who)}</li>`).join("")}</ul>` : `<div class="empty">No bills yet.</div>`}</div>
+  ${L("bills").length ? `<div class="card"><h2>Manage</h2><ul>${L("bills").map(x => `<li><span class="t">${esc(x.title)} ${money(x.amount)}<div class="mute">${esc(x.rep || "one time")} from ${esc(x.date)}</div></span><button class="x" data-act="bill-del" data-id="${esc(x.id)}" aria-label="Delete bill">×</button></li>`).join("")}</ul></div>` : ""}`;
 }
 function vSpend() {
   const mon = today().slice(0, 7), ex = L("expenses");
@@ -379,7 +470,7 @@ function vSpend() {
     <div class="card"><h2>This month</h2><div class="big">${money(total)}</div></div>
     <div class="grid2"><div class="card"><h2>By category</h2>${bars(by("cat"), k => k || "Uncategorized")}</div>
     <div class="card"><h2>By member</h2>${bars(by("who"), k => mName(k))}</div></div>
-    <div class="card"><h2>Recent</h2>${list.length ? `<ul>${list.map(e => `<li><span class="t">${money(e.amount)} ${esc(e.cat || "Uncategorized")}<div class="mute">${esc(e.date)}${e.note ? " · " + esc(e.note) : ""}</div></span>${chip(e.who)}<button class="x" data-act="exp-del" data-id="${e.id}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">No expenses yet.</div>`}</div>`;
+    <div class="card"><h2>Recent</h2>${list.length ? `<ul>${list.map(e => `<li><span class="t">${money(e.amount)} ${esc(e.cat || "Uncategorized")}<div class="mute">${esc(e.date)}${e.note ? " · " + esc(e.note) : ""}</div></span>${chip(e.who)}<button class="x" data-act="exp-del" data-id="${esc(e.id)}" aria-label="Delete">×</button></li>`).join("")}</ul>` : `<div class="empty">No expenses yet.</div>`}</div>`;
 }
 
 const TEMPLATES = ["Running late", "Dinner at ___?", "Can you pick up ___?", "We need ___", "Who is covering ___?", "Reminder: ___"];
@@ -393,10 +484,10 @@ function vBoard() {
       <div class="meta">${chip(p.by)}${p.kind === "ask" ? `<span class="chip" style="background:var(--warn)">${p.done ? "answered" : "question"}${p.to ? " for " + esc(mName(p.to)) : ""}</span>` : ""}<span class="mute">${new Date(p.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span></div>
       <div class="body ${p.done ? "mute" : ""}">${esc(p.text)}</div>
       <div class="acts">
-        ${canAck ? `<button class="btn small" data-act="ack" data-id="${p.id}">Got it</button>` : ""}
-        ${p.kind === "ask" && !p.done ? `<button class="btn ghost small" data-act="post-done" data-id="${p.id}">Mark answered</button>` : ""}
-        <button class="btn ghost small" data-act="pin" data-id="${p.id}">${p.pin ? "Unpin" : "Pin"}</button>
-        ${p.by === me ? `<button class="btn ghost small" data-act="post-del" data-id="${p.id}">Delete</button>` : ""}
+        ${canAck ? `<button class="btn small" data-act="ack" data-id="${esc(p.id)}">Got it</button>` : ""}
+        ${p.kind === "ask" && !p.done ? `<button class="btn ghost small" data-act="post-done" data-id="${esc(p.id)}">Mark answered</button>` : ""}
+        <button class="btn ghost small" data-act="pin" data-id="${esc(p.id)}">${p.pin ? "Unpin" : "Pin"}</button>
+        ${p.by === me ? `<button class="btn ghost small" data-act="post-del" data-id="${esc(p.id)}">Delete</button>` : ""}
         ${ackers.length ? `<span class="mute">Seen by ${esc(ackers.join(", "))}</span>` : ""}
       </div></div>`;
   };
@@ -423,20 +514,26 @@ function vMore() {
   <div class="card"><h2>Household</h2>
     <form class="row" data-form="hhname"><input class="grow" type="text" name="name" value="${esc(S.household.name)}" required><button class="btn ghost">Rename</button></form>
     <form class="row" data-form="member"><input class="grow" type="text" name="name" placeholder="Add a member" required><button class="btn">Add</button></form>
-    <ul>${L("members").map(m => `<li><span class="chip" style="background:${m.color}">${esc(m.name)}</span><span class="t mute">${m.id === DEVICE.actor ? "this device" : ""}</span>${L("members").length > 1 ? `<button class="x" data-act="member-del" data-id="${m.id}" aria-label="Remove">×</button>` : ""}</li>`).join("")}</ul>
+    <ul>${L("members").map(m => `<li><span class="chip" style="background:${esc(m.color)}">${esc(m.name)}</span><span class="t mute">${m.id === DEVICE.actor ? "this device" : ""}</span>${L("members").length > 1 ? `<button class="x" data-act="member-del" data-id="${esc(m.id)}" aria-label="Remove">×</button>` : ""}</li>`).join("")}</ul>
     <div class="note">Pick who is using this device from the menu at the top.</div></div>
   <div class="card"><h2>Share between devices</h2>
     <p class="mute" style="margin-top:0">There is no live sync yet. Send your changes, and the other person merges them. The newest edit to each item wins.</p>
     <div class="row"><button class="btn" data-act="share-backup">Send my changes</button><button class="btn ghost" data-act="export">Save backup file</button></div>
     <p class="mute">Merge a file from another device:</p><input type="file" id="mergeFile" accept=".json,application/json">
     <p class="mute">Replace everything with a backup:</p><input type="file" id="importFile" accept=".json,application/json">
-    ${warn ? `<div class="note">Browser storage is blocked here, so changes are not saved. Save a backup before leaving.</div>` : ""}</div>
+    </div>
   <div class="card"><h2>Help: set up on each device</h2>${HELP}</div>
   <div class="card"><h2>Recent activity</h2>${act.length ? `<ul>${act.map(x => `<li><span class="t">${esc(x.text)}</span><span class="mute">${esc(mName(x.by))}</span></li>`).join("")}</ul>` : `<div class="empty">Nothing yet.</div>`}</div>
   <div class="card"><h2>Reset</h2><button class="btn ghost" data-act="reset">Erase all data on this device</button></div>`;
 }
 
 /* ============ shell ============ */
+function notices() {
+  return (warn ? `<div class="alert" role="alert"><b>Your changes are not being saved.</b> This device's storage is full or blocked. Save a backup file before you close Ravenhold.
+    <div class="row"><button class="btn small" data-act="export">Save backup file</button></div></div>` : "")
+  + (damagedKeys().length ? `<div class="alert" role="alert"><b>Your saved data could not be read, so Ravenhold opened empty.</b> Nothing was thrown away: the unreadable copy is still on this device. If you have a backup file, restore it now.
+    <div class="row"><button class="btn small" data-act="open-settings">Restore a backup</button><button class="btn ghost small" data-act="damaged-save">Save the unreadable copy</button><button class="btn ghost small" data-act="damaged-drop">Delete it</button></div></div>` : "");
+}
 function render() {
   document.documentElement.dataset.theme = DEVICE.theme;
   const tc = document.querySelector("meta[name=theme-color]"); if (tc) tc.content = getComputedStyle(document.documentElement).getPropertyValue("--card").trim() || "#fff";
@@ -446,7 +543,7 @@ function render() {
   document.getElementById("gear").className = "gear" + (showMore ? " on" : "");
   const n = pendingForMe();
   document.getElementById("tabs").innerHTML = TABS.map(t => `<button class="${!showMore && t.id === tab ? "on" : ""}" data-tab="${t.id}"><svg viewBox="0 0 24 24">${t.icon}</svg>${t.label}${t.id === "board" && n ? `<span class="badge">${n}</span>` : ""}</button>`).join("");
-  document.getElementById("view").innerHTML = showMore ? vMore() : TABS.find(t => t.id === tab).render();
+  document.getElementById("view").innerHTML = notices() + (showMore ? vMore() : TABS.find(t => t.id === tab).render());
   if (focusSel) document.querySelector(focusSel)?.focus();
 }
 const go = id => { tab = id; showMore = false; window.scrollTo(0, 0); render(); };
@@ -455,24 +552,26 @@ document.getElementById("gear").addEventListener("click", () => { showMore = !sh
 document.getElementById("actor").addEventListener("change", e => { DEVICE.actor = e.target.value; saveDev(); render(); });
 
 document.getElementById("view").addEventListener("submit", e => {
-  e.preventDefault();
+  e.preventDefault(); refresh();
   const f = e.target, k = f.dataset.form, v = Object.fromEntries(new FormData(f));
   const text = (v.title || v.text || "").trim(), A = DEVICE.actor;
   if (k === "task") { S.tasks.push(stamp({ id: uid(), title: text, who: v.who, due: v.due, rep: v.rep, done: false, by: A })); commit(`Added to-do “${text}”`); }
   else if (k === "daytask") { S.tasks.push(stamp({ id: uid(), title: text, who: v.who, due: selDay, rep: v.rep, done: false, by: A })); commit(`Added to-do “${text}”`); }
   else if (k === "event") { S.events.push(stamp({ id: uid(), title: text, date: selDay, time: v.time, cat: v.cat, who: v.who, rep: v.rep })); commit(`Added event “${text}”`); }
-  else if (k === "bill") { S.bills.push(stamp({ id: uid(), title: text, amount: parseFloat(v.amount) || 0, date: v.date, rep: v.rep, who: v.who, paid: {} })); commit(`Added bill “${text}”`); }
+  else if (k === "bill") { S.bills.push(stamp({ id: uid(), title: text, amount: parseFloat(v.amount) || 0, date: v.date, rep: v.rep, who: v.who, paid: {}, paidU: {} })); commit(`Added bill “${text}”`); }
   else if (k === "post") { S.posts.push(stamp({ id: uid(), text, by: A, at: new Date().toISOString(), kind: v.kind, to: v.to, pin: false, done: false, acks: {} })); commit(v.kind === "ask" ? `Asked: ${text.slice(0, 40)}` : ""); }
   else if (k === "item") { S.items.push(stamp({ id: uid(), list: selList, title: text, qty: (v.qty || "").trim(), done: false })); commit("", "form[data-form=item] input[name=title]"); }
   else if (k === "list") { const l = stamp({ id: uid(), name: v.name.trim() }); S.lists.push(l); selList = l.id; commit(`Created list “${l.name}”`, "form[data-form=item] input[name=title]"); }
   else if (k === "expense") { const amt = parseFloat(v.amount); if (!(amt > 0)) return; S.expenses.push(stamp({ id: uid(), amount: amt, cat: (v.cat || "").trim(), who: v.who, date: v.date, note: (v.note || "").trim() })); commit(`Logged ${money(amt)} ${v.cat || "expense"}`); }
   else if (k === "member") { const n = v.name.trim(); S.members.push(stamp({ id: uid(), name: n, color: COLORS[S.members.length % COLORS.length] })); commit(`Added member ${n}`); }
-  else if (k === "hhname") { S.household.name = v.name.trim(); commit("Renamed household"); }
+  else if (k === "hhname") { S.household.name = v.name.trim(); stamp(S.household); commit("Renamed household"); }
 });
 
 document.getElementById("view").addEventListener("click", e => {
   const b = e.target.closest("[data-act]"); if (!b) return;
   const a = b.dataset.act, id = b.dataset.id;
+  /* another tab may have deleted the thing that was tapped */
+  if (refresh() && id && !["theme", "msub"].includes(a) && !COLL.some(k => L(k).some(x => x.id === id))) return render();
   const find = arr => S[arr].find(x => x.id === id);
   if (a === "pick-day") { selDay = b.dataset.day; commit(); }
   else if (a === "who") { fWho = id; render(); }
@@ -490,9 +589,9 @@ document.getElementById("view").addEventListener("click", e => {
   else if (a === "task-del") { const t = find("tasks"); kill(t); commit(`Deleted to-do “${t.title}”`); }
   else if (a === "event-del") { const t = find("events"); if (t.rep && !confirm("Delete this repeating event on every date?")) return; kill(t); commit(`Deleted event “${t.title}”`); }
   else if (a === "bill-paid") {
-    const x = find("bills"), d = b.dataset.d; x.paid ||= {}; const key = x.id + "|" + d;
+    const x = find("bills"), d = b.dataset.d; x.paid ||= {}; x.paidU ||= {}; x.paidU[d] = now(); const key = x.id + "|" + d;
     if (x.paid[d]) { delete x.paid[d]; S.expenses.filter(z => z.link === key && !z.del).forEach(kill); stamp(x); commit(`Unmarked “${x.title}” paid`); }
-    else { x.paid[d] = true; stamp(x); S.expenses.push(stamp({ id: uid(), amount: x.amount, cat: "Bills", who: x.who || DEVICE.actor, date: today(), note: x.title, link: key })); commit(`Paid ${x.title} ${money(x.amount)}`); }
+    else { x.paid[d] = true; stamp(x); S.expenses = S.expenses.filter(z => z.link !== key); S.expenses.push(stamp({ id: payId(key), amount: x.amount, cat: "Bills", who: x.who || DEVICE.actor, date: today(), note: x.title, link: key })); commit(`Paid ${x.title} ${money(x.amount)}`); }
   }
   else if (a === "bill-del") { const x = find("bills"); if (!confirm(`Delete bill “${x.title}”?`)) return; kill(x); commit(`Deleted bill “${x.title}”`); }
   else if (a === "pick-list") { selList = id; render(); }
@@ -522,8 +621,11 @@ document.getElementById("view").addEventListener("click", e => {
   }
   else if (a === "theme") { DEVICE.theme = id; saveDev(); render(); }
   else if (a === "export") downloadBackup();
+  else if (a === "open-settings") { showMore = true; render(); document.getElementById("importFile").scrollIntoView({ block: "center" }); }
+  else if (a === "damaged-save") damagedKeys().forEach(k => download(new Blob([localStorage.getItem(k)], { type: "text/plain" }), `ravenhold-unreadable-${k.slice(DAMAGED.length)}.txt`));
+  else if (a === "damaged-drop") { if (confirm("Delete the unreadable copy? It cannot be brought back.")) { damagedKeys().forEach(k => localStorage.removeItem(k)); render(); } }
   else if (a === "share-backup") shareBackup();
-  else if (a === "reset") { if (confirm("Erase ALL Ravenhold data on this device?")) { S = blank(); ensureBasics(); DEVICE.actor = S.members[0].id; saveDev(); selList = null; commit(); } }
+  else if (a === "reset") { if (confirm("Erase ALL Ravenhold data on this device?")) { damagedKeys().forEach(k => localStorage.removeItem(k)); locked = false; S = blank(); ensureBasics(); DEVICE.actor = S.members[0].id; saveDev(); selList = null; commit(); } }
 });
 
 document.getElementById("view").addEventListener("change", e => {
@@ -531,13 +633,19 @@ document.getElementById("view").addEventListener("change", e => {
   const r = new FileReader();
   r.onload = () => {
     try {
-      const d = JSON.parse(r.result);
+      const d = JSON.parse(r.result); refresh();
       if (id === "mergeFile") { const res = mergeData(d); commit(`Merged: ${res.added} new, ${res.updated} updated`); alert(`Merged. ${res.added} new, ${res.updated} updated.`); }
-      else { if (!confirm("Replace all current data with this backup?")) return; S = migrate(d); ensureBasics(); saveDev(); commit("Imported backup"); }
+      else { if (!confirm("Replace all current data with this backup?")) return; S = migrate(d); locked = false; ensureBasics(); saveDev(); commit("Imported backup"); }
     } catch (err) { alert("That file is not a Ravenhold backup."); }
   };
   r.readAsText(e.target.files[0]);
 });
+
+/* show another tab's changes as they happen, unless something is half-typed here */
+const typing = () => [...document.querySelectorAll("#view input, #view textarea")].some(x => !["checkbox", "file"].includes(x.type) && x.value !== x.defaultValue);
+const follow = () => { if (refresh() && !typing()) render(); };
+window.addEventListener("storage", e => { if (e.key === KEY) follow(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) follow(); });
 
 loadAll(); save(); render();
 </script>
